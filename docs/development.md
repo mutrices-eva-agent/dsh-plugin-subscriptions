@@ -30,6 +30,16 @@ Additional lifecycle scripts in `package.json`:
 
 Type checking runs inside both `pnpm build` (`tsc`) and `pnpm test` (`tsc -p tsconfig.test.json`); there is no separate `typecheck` script.
 
+## Read-only quota service for host plugins
+
+The fork provides `subscriptionQuotaV1` in the host's Cordis context, including on headless hosts. A consumer can discover it with `ctx.get('subscriptionQuotaV1')`. Pass the canonical account key and upstream model ID to `readCached({ provider, account, model })`; picker aliases and pool IDs are not account bindings.
+
+- `fresh`: a copy of the applicable observed windows (used percentage, window kind, and scope, reset or duration when known), with `fetchedAt` and `staleAt` in epoch milliseconds. Freshness ends at the earlier of the cache deadline and the next known applicable reset. A reset time is not evidence of new quota.
+- `stale`: a previous observation cannot be relied on. For example, its deadline passed or its refresh failed.
+- `unknown`: no usable observation. This includes a cold cache, providers without a supported endpoint, disabled providers, and installs with pooling disabled.
+
+Reads never fetch, consume, or refresh quota; normal Settings and pool activity populate the cache. The service neither enumerates accounts nor returns credentials, plan details, credit balances, reset credits, or raw errors. It does not bind a selected account to a request, reserve quota, or stop paid-credit fallback. Treat it as telemetry, not permission to dispatch.
+
 ## Offline Playwright UI regression checks
 
 Eight standalone browser scripts under `test/*-browser.mjs` bundle React fixtures via the installed `rolldown` package and drive headless Chromium completely offline (no live DSH server, no real accounts or credentials).

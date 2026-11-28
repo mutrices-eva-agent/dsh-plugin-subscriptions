@@ -86,6 +86,17 @@ interface FailureEntry {
 
 type CacheEntry = SnapshotEntry | FailureEntry
 
+/** Observation only: no route eligibility, account binding, or spending authorization. */
+export type CachedSubscriptionQuota =
+  | { readonly status: 'unknown' | 'stale' }
+  | { readonly status: 'fresh'; readonly fetchedAt: number; readonly staleAt: number; readonly windows: readonly Readonly<UsageWindow>[] }
+
+export interface SubscriptionQuotaV1 {
+  readonly version: 1
+  /** Read already-observed windows for a canonical account and upstream model ID. Never fetches. */
+  readCached(member: ConcretePoolMember): CachedSubscriptionQuota
+}
+
 /**
  * Per-ACCOUNT usage snapshots with in-flight dedupe and
  * stale-while-revalidate refresh. Providers without a usage endpoint
@@ -198,6 +209,30 @@ export class PoolUsageTracker {
     }
   }
 
+  /** Read without refreshing or revealing raw provider data. */
+  readCachedQuota(member: ConcretePoolMember): CachedSubscriptionQuota {
+    const entry = this.entries.get(`${member.provider}/${member.account}`)
+    if (!entry) return { status: 'unknown' }
+    if (!entry.snapshot) return { status: entry.lastSnapshot ? 'stale' : 'unknown' }
+    const now = Date.now()
+    const fetchedAt = entry.fetchedAt ?? entry.at
+    if (entry.at === Number.NEGATIVE_INFINITY || fetchedAt > now || now >= fetchedAt + this.ttlMs) return { status: 'stale' }
+    if (!entry.snapshot.supported) return { status: 'unknown' }
+    const windows = (entry.snapshot.windows ?? []).filter(window => windowApplies(window, member.model, member.provider))
+    if (windows.length === 0 || windows.some(({ usedPercent, resetsAt, durationMs }) => !Number.isFinite(usedPercent)
+      || usedPercent < 0 || usedPercent > 100
+      || (resetsAt !== undefined && !Number.isFinite(resetsAt))
+      || (durationMs !== undefined && (!Number.isFinite(durationMs) || durationMs <= 0)))) return { status: 'unknown' }
+    const staleAt = windows.reduce((until, window) => Math.min(until, window.resetsAt ?? until), fetchedAt + this.ttlMs)
+    if (now >= staleAt) return { status: 'stale' }
+    return { status: 'fresh', fetchedAt, staleAt, windows: windows.map(({ kind, usedPercent, scope, resetsAt, durationMs }) => ({
+      kind, usedPercent,
+      ...scope === undefined ? {} : { scope },
+      ...resetsAt === undefined ? {} : { resetsAt },
+      ...durationMs === undefined ? {} : { durationMs },
+    })) }
+  }
+
   /** Decorate a copy for UI consumers; raw snapshots and routing stay unchanged. */
   async displaySnapshotFor(provider: ProviderId, account: string, force = false): Promise<ProviderUsage> {
     const snapshot = await this.snapshotFor(provider, account, force)
@@ -219,16 +254,21 @@ export class PoolUsageTracker {
     const entry = this.entries.get(key)
     // Respect a usage-endpoint cooldown; inference errors do not lift it.
     if (entry?.snapshot !== undefined) this.entries.set(key, { ...entry, at: Number.NEGATIVE_INFINITY })
+    this.inflight.delete(key)
   }
 
-  /** Drop cached snapshots: one account, or a whole provider when `account` is omitted. */
+  /** Drop cached snapshots and detach older refreshes. */
   invalidate(provider: ProviderId, account?: string): void {
     if (account !== undefined) {
-      this.entries.delete(`${provider}/${account}`)
+      const key = `${provider}/${account}`
+      this.entries.delete(key)
+      this.inflight.delete(key)
       return
     }
-    for (const key of [...this.entries.keys()]) {
-      if (key.startsWith(`${provider}/`)) this.entries.delete(key)
+    for (const key of new Set([...this.entries.keys(), ...this.inflight.keys()])) {
+      if (!key.startsWith(`${provider}/`)) continue
+      this.entries.delete(key)
+      this.inflight.delete(key)
     }
   }
 
@@ -254,11 +294,14 @@ export class PoolUsageTracker {
       pending = fetcher().then(
         (snapshot) => {
           const fetchedAt = Date.now()
-          this.entries.set(key, { snapshot, at: fetchedAt, fetchedAt })
+          if (this.inflight.get(key) === pending) this.entries.set(key, { snapshot, at: fetchedAt, fetchedAt })
           return snapshot
         },
         (error: unknown) => {
-          if (!isMissingOrInvalidCredential(error)) {
+          if (this.inflight.get(key) !== pending) throw error
+          if (isMissingOrInvalidCredential(error)) {
+            this.entries.delete(key)
+          } else {
             this.entries.set(key, {
               error,
               at: Date.now(),
@@ -270,7 +313,7 @@ export class PoolUsageTracker {
           throw error
         },
       ).finally(() => {
-        this.inflight.delete(key)
+        if (this.inflight.get(key) === pending) this.inflight.delete(key)
       })
       this.inflight.set(key, pending)
     }

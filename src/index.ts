@@ -87,7 +87,7 @@ import { registerWithAlias } from './tools/registration.js'
 import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
 import { PoolHealthRegistry } from './providers/pool-health.js'
-import { PoolUsageTracker } from './providers/pool-usage.js'
+import { PoolUsageTracker, type SubscriptionQuotaV1 } from './providers/pool-usage.js'
 import { observeUsageFetchers, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
 import { WindowStore } from './usage/window-store.js'
 import type { HostSessionQuery } from './usage/host-events.js'
@@ -152,6 +152,13 @@ import { ProviderSettingsStore, PROVIDER_TOOLS, validatePreferences } from './pr
 import { ModelSpeeds } from './model-speeds.js'
 
 export type { ModelEntry, ProviderUsage, UsageWindow } from './providers/common.js'
+export type { CachedSubscriptionQuota, SubscriptionQuotaV1 } from './providers/pool-usage.js'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    subscriptionQuotaV1: SubscriptionQuotaV1
+  }
+}
 export type { RateLimitConfig, RateLimitWait } from './providers/rate-limit.js'
 export type { ProviderStatus } from './auth/rpc.js'
 export type { AntigravitySession, ClaudeSession, CodexSession, CopilotSession, GrokSession, ProviderId } from './auth/store.js'
@@ -1225,6 +1232,13 @@ export function apply(ctx: Context, config: Config): void {
       onRequestEnd,
     })
   }
+
+  ctx.provide('subscriptionQuotaV1', {
+    version: 1,
+    readCached: member => preferences.providerEnabled(member.provider)
+      ? poolUsage?.readCachedQuota(member) ?? { status: 'unknown' }
+      : { status: 'unknown' },
+  } satisfies SubscriptionQuotaV1)
 
   // Keep the full catalog for the editor and routing; filter only picker enumeration.
   const fullCatalogs = new Map<ProviderId, (provider: string) => Promise<readonly LlmModelInfo[]>>()
